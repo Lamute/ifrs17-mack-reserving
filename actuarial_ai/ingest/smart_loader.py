@@ -43,26 +43,58 @@ _DATE_PATTERNS = [
 ]
 
 
+def _safe_to_datetime(*args, **kwargs) -> pd.Series:
+    """pd.to_datetime wrapper that never raises.
+
+    Newer pandas versions can raise ValueError (e.g. from the internal
+    mixed-input check in array_to_datetime) for genuinely messy/mixed-format
+    columns even when errors="coerce" is passed -- "coerce" is meant to turn
+    unparseable values into NaT, not to guarantee the call never raises. Since
+    this whole module exists specifically to tolerate messy real-world data,
+    any such failure is treated as "this parsing strategy doesn't apply here"
+    rather than letting the app crash.
+    """
+    try:
+        result = pd.to_datetime(*args, **kwargs)
+        if not isinstance(result, pd.Series):
+            result = pd.Series(result)
+        return result
+    except (ValueError, TypeError):
+        # Build an all-NaT series matching the length/index of whichever
+        # positional/keyword argument looks like the data being parsed.
+        data = args[0] if args else kwargs.get("arg")
+        if isinstance(data, pd.Series):
+            return pd.Series(pd.NaT, index=data.index)
+        try:
+            n = len(data)
+        except TypeError:
+            n = 1
+        return pd.Series([pd.NaT] * n)
+
+
 def parse_dates_robust(series: pd.Series) -> tuple[pd.Series, str]:
     """
     Tries several date-parsing strategies and returns (parsed_series, method_used).
     Handles: ISO dates, dot-separated dd.mm.yyyy / dd.mm.yy, slash/dash
     separated dates, Excel serial date numbers, and a plain-number fallback
-    (e.g. a date typed as 20240115 or an Excel serial like 45300).
+    (e.g. a date typed as 20240115 or an Excel serial like 45300), while
+    tolerating columns that are genuinely not date-like or that mix several
+    incompatible formats (such columns simply fail to beat any strategy's
+    score and fall through with method "none").
     """
     raw = series.astype(str).str.strip()
     non_null = raw[raw.str.lower() != "nan"]
     if len(non_null) == 0:
-        return pd.to_datetime(series, errors="coerce"), "empty"
+        return _safe_to_datetime(series, errors="coerce"), "empty"
 
-    best_result, best_method, best_score = pd.to_datetime(series, errors="coerce"), "none", -1.0
+    best_result, best_method, best_score = _safe_to_datetime(series, errors="coerce"), "none", -1.0
 
     # 1) explicit format patterns (handles the "full stop" dd.mm.yyyy case explicitly)
     for fmt, pattern in _DATE_PATTERNS:
         matches = non_null.str.match(pattern)
         if matches.sum() == 0:
             continue
-        parsed = pd.to_datetime(raw, format=fmt, errors="coerce")
+        parsed = _safe_to_datetime(raw, format=fmt, errors="coerce")
         score = parsed.notna().sum() / len(raw)
         if score > best_score:
             best_result, best_method, best_score = parsed, f"format:{fmt}", score
@@ -72,7 +104,7 @@ def parse_dates_robust(series: pd.Series) -> tuple[pd.Series, str]:
     numeric = pd.to_numeric(raw, errors="coerce")
     plausible_serial = numeric.between(20000, 60000)  # roughly 1954-2064
     if plausible_serial.sum() / max(len(raw), 1) > 0.5:
-        parsed = pd.to_datetime(numeric, unit="D", origin="1899-12-30", errors="coerce")
+        parsed = _safe_to_datetime(numeric, unit="D", origin="1899-12-30", errors="coerce")
         score = parsed.notna().sum() / len(raw)
         if score > best_score:
             best_result, best_method, best_score = parsed, "excel_serial", score
@@ -80,14 +112,14 @@ def parse_dates_robust(series: pd.Series) -> tuple[pd.Series, str]:
     # 3) 8-digit numeric dates (YYYYMMDD) typed in as a plain number
     eight_digit = raw.str.match(r"^\d{8}$")
     if eight_digit.sum() / max(len(raw), 1) > 0.5:
-        parsed = pd.to_datetime(raw, format="%Y%m%d", errors="coerce")
+        parsed = _safe_to_datetime(raw, format="%Y%m%d", errors="coerce")
         score = parsed.notna().sum() / len(raw)
         if score > best_score:
             best_result, best_method, best_score = parsed, "yyyymmdd_number", score
 
     # 4) fallback: let pandas infer, dayfirst True then False, keep the better one
     for dayfirst in (True, False):
-        parsed = pd.to_datetime(raw, errors="coerce", dayfirst=dayfirst)
+        parsed = _safe_to_datetime(raw, errors="coerce", dayfirst=dayfirst)
         score = parsed.notna().sum() / len(raw)
         if score > best_score:
             best_result, best_method, best_score = parsed, f"pandas_inferred(dayfirst={dayfirst})", score
